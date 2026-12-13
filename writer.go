@@ -272,7 +272,10 @@ func (w *Writer[T]) writeLoop() {
 		case opFlush:
 			cmd.resCh <- w.flush()
 		case opDelete:
-			cmd.resCh <- pruneSegmentsBefore(w.store, w.activeSegID, cmd.ns, w.closedMaxTs)
+			prevCached := len(w.closedMaxTs)
+			err := pruneSegmentsBefore(w.store, w.activeSegID, cmd.ns, w.closedMaxTs)
+			w.compactClosedMaxTs(prevCached)
+			cmd.resCh <- err
 		default:
 			cmd.resCh <- w.shutdown()
 			return
@@ -421,7 +424,7 @@ func (w *Writer[T]) rotate() error {
 	// The sealed segment is already fsynced, so a close failure cannot lose
 	// data; the handle is released either way.
 	_ = w.file.Close()
-	w.closedMaxTs[w.activeSegID] = w.activeMaxTs
+	w.recordClosedMaxTs(w.activeSegID, w.activeMaxTs)
 	w.file, w.activeSegID, w.activeSegBytes = f, next, 0
 	w.orphanSeg = 0
 	w.store.setTail(true, w.activeSegID, 0)
@@ -451,4 +454,38 @@ func (w *Writer[T]) createNextSegment(next uint64, path string) (segmentFile, er
 		return nil, fmt.Errorf("%w: orphaned segment %d is not empty", ErrCorruptDatabase, next)
 	}
 	return f, nil
+}
+
+// recordClosedMaxTs caches maxTs for sealed segment segID while bounding the
+// cache to maxClosedMaxTsCache entries across long-running archival workloads.
+func (w *Writer[T]) recordClosedMaxTs(segID uint64, maxTs int64) {
+	if len(w.closedMaxTs) >= maxClosedMaxTsCache {
+		const keep = maxClosedMaxTsCache / 2
+		var floor uint64
+		if segID > keep {
+			floor = segID - keep
+		}
+		next := make(map[uint64]int64, keep+1)
+		for id, ts := range w.closedMaxTs {
+			if id > floor {
+				next[id] = ts
+			}
+		}
+		w.closedMaxTs = next
+	}
+	w.closedMaxTs[segID] = maxTs
+}
+
+// compactClosedMaxTs reallocates closedMaxTs after a large retention prune so
+// Go map bucket arrays do not stay pinned at historical peak sizes.
+func (w *Writer[T]) compactClosedMaxTs(prevLen int) {
+	cur := len(w.closedMaxTs)
+	if prevLen <= 64 || cur*4 > prevLen {
+		return
+	}
+	next := make(map[uint64]int64, cur)
+	for id, ts := range w.closedMaxTs {
+		next[id] = ts
+	}
+	w.closedMaxTs = next
 }

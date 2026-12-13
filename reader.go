@@ -482,6 +482,19 @@ func (r *Reader[T]) segmentHasData(f *os.File, id uint64) (bool, error) {
 		return false, nil
 	}
 	if _, serr := os.Stat(segmentPath(r.store.dir, id+1)); serr == nil {
+		// Another writer may have populated id and rotated to id+1 between the
+		// initial empty read and the stat check; re-check id once before
+		// declaring a closed segment empty.
+		if limit, limited := r.store.committedLimit(id); limited {
+			return limit > 0, nil
+		}
+		n, err = f.ReadAt(r.probe[:], 0)
+		if n == 1 {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, fmt.Errorf("tsdb: read segment: %w", err)
+		}
 		return false, fmt.Errorf("%w: closed segment %d has no frames", ErrCorruptDatabase, id)
 	}
 	return false, nil

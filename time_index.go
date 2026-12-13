@@ -198,7 +198,7 @@ func segmentExpired(store *storeHandle, id, activeSegID uint64, beforeNs int64, 
 	if err != nil {
 		return false, err
 	}
-	if cachedMaxTs != nil {
+	if cachedMaxTs != nil && len(cachedMaxTs) < maxClosedMaxTsCache {
 		cachedMaxTs[id] = maxTs
 	}
 	return maxTs < beforeNs, nil

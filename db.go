@@ -95,7 +95,7 @@ func (b *Builder) Create() error {
 	case len(b.stores) > maxStoresPerDB:
 		return fmt.Errorf("%w: more than %d stores registered", ErrInvalidSchema, maxStoresPerDB)
 	}
-	if err := checkCreateTarget(b.dir); err != nil {
+	if err := checkCreateTarget(b.dir, b.names); err != nil {
 		return err
 	}
 	data, err := encodeSchema(b.stores)
@@ -105,20 +105,41 @@ func (b *Builder) Create() error {
 	if err := os.MkdirAll(b.dir, 0o755); err != nil { //nolint:gosec // Database directories are world-readable by design (0o755).
 		return fmt.Errorf("tsdb: create database directory: %w", err)
 	}
+	if err := stageSchemaTempFile(b.dir, data); err != nil {
+		return err
+	}
 	for _, s := range b.stores {
-		if err := os.Mkdir(filepath.Join(b.dir, s.name), 0o755); err != nil { //nolint:gosec // Store directories are world-readable by design (0o755).
-			if errors.Is(err, fs.ErrExist) {
-				return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
-			}
-			return fmt.Errorf("tsdb: create store directory: %w", err)
+		if err := ensureEmptyStoreDir(filepath.Join(b.dir, s.name)); err != nil {
+			return err
 		}
 	}
-	return writeSchemaFileAtomic(b.dir, data)
+	return commitSchemaTempFile(b.dir)
+}
+
+// ensureEmptyStoreDir creates storeDir, or accepts an existing empty store
+// directory left behind by an earlier aborted Create.
+func ensureEmptyStoreDir(storeDir string) error {
+	err := os.Mkdir(storeDir, 0o755) //nolint:gosec // Store directories are world-readable by design (0o755).
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("tsdb: create store directory: %w", err)
+	}
+	ok, verr := isEmptyRegularDir(storeDir)
+	if verr != nil {
+		return verr
+	}
+	if !ok {
+		return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
+	}
+	return nil
 }
 
 // checkCreateTarget rejects a target that already holds a database or any
-// entry other than a stale schema.tmp left by an aborted Create.
-func checkCreateTarget(dir string) error {
+// entry other than a stale schema.tmp (and empty directories of registered
+// stores) left by an aborted Create.
+func checkCreateTarget(dir string, allowedStores map[string]bool) error {
 	fi, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -133,15 +154,57 @@ func checkCreateTarget(dir string) error {
 	if err != nil {
 		return fmt.Errorf("tsdb: list database directory: %w", err)
 	}
+	hasTemp := false
 	for _, e := range entries {
 		if e.Name() == schemaFileName {
 			return fmt.Errorf("%w: schema file present in %s", ErrAlreadyExists, dir)
 		}
-		if e.Name() != schemaTempFileName {
+		if e.Name() == schemaTempFileName {
+			if !e.Type().IsRegular() {
+				return fmt.Errorf("%w: directory %s is not empty", ErrAlreadyExists, dir)
+			}
+			hasTemp = true
+		}
+	}
+	if !hasTemp {
+		if len(entries) > 0 {
+			return fmt.Errorf("%w: directory %s is not empty", ErrAlreadyExists, dir)
+		}
+		return nil
+	}
+	for _, e := range entries {
+		if e.Name() == schemaTempFileName {
+			continue
+		}
+		if !e.IsDir() || !e.Type().IsDir() || !allowedStores[e.Name()] {
+			return fmt.Errorf("%w: directory %s is not empty", ErrAlreadyExists, dir)
+		}
+		ok, err := isEmptyRegularDir(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return fmt.Errorf("%w: directory %s is not empty", ErrAlreadyExists, dir)
 		}
 	}
 	return nil
+}
+
+// isEmptyRegularDir reports whether path is a non-symlink directory with zero
+// entries.
+func isEmptyRegularDir(path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false, fmt.Errorf("tsdb: stat store directory: %w", err)
+	}
+	if !fi.Mode().IsDir() {
+		return false, nil
+	}
+	sub, err := os.ReadDir(path)
+	if err != nil {
+		return false, fmt.Errorf("tsdb: list store directory: %w", err)
+	}
+	return len(sub) == 0, nil
 }
 
 // storeHandle is the per-store state shared by all tables, writers, and

@@ -374,3 +374,187 @@ func testFrameReadRacingWriterAttach(t *testing.T, cut func([]byte) int) {
 	}
 	tbl.store.setTail(false, 0, 0)
 }
+
+func TestConcurrentDeleteBeforeAndReaderPositioning(t *testing.T) {
+	dir := createTestDB(t, 4, 4*wtRowBytes)
+	db, tbl := openRows(t, dir)
+	defer func() { _ = db.Close() }()
+
+	var (
+		stop    = make(chan struct{})
+		wg      sync.WaitGroup
+		written atomic.Int64
+		pruned  atomic.Int64
+	)
+	checkReaderErr := func(label string, err error) bool {
+		if err == nil {
+			return false
+		}
+		if errors.Is(err, ErrSegmentDeleted) {
+			return true
+		}
+		t.Errorf("%s unexpected error: %v", label, err)
+		return true
+	}
+
+	// 4 live-tailing readers reopen from the pruning watermark whenever
+	// retention overtakes them and must never see raw OS access-denied or
+	// spurious corruption errors.
+	for k := 0; k < 4; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var (
+				r       *Reader[wtRow]
+				haveSeq bool
+				lastSeq int64
+			)
+			defer func() {
+				if r != nil {
+					_ = r.Close()
+				}
+			}()
+			openFrom := wtTime(0)
+			for {
+				if r == nil {
+					var err error
+					r, err = tbl.Reader(openFrom, time.Time{})
+					if err != nil {
+						t.Errorf("open tailer: %v", err)
+						return
+					}
+					haveSeq = false
+				}
+				ts, row, err := r.Read()
+				if err != nil {
+					_ = r.Close()
+					r = nil
+					if !errors.Is(err, ErrSegmentDeleted) {
+						t.Errorf("tailer read: %v", err)
+						return
+					}
+					floor := pruned.Load()
+					if haveSeq && lastSeq+1 > floor {
+						floor = lastSeq + 1
+					}
+					openFrom = wtTime(int(floor))
+					continue
+				}
+				if ts.IsZero() {
+					select {
+					case <-stop:
+						target := written.Load()
+						if target == 0 || (haveSeq && lastSeq == target-1) {
+							return
+						}
+					default:
+					}
+					time.Sleep(50 * time.Microsecond)
+					continue
+				}
+				if haveSeq && row.Seq != lastSeq+1 {
+					t.Errorf("tailer sequence gap: got %d after %d", row.Seq, lastSeq)
+					return
+				}
+				haveSeq, lastSeq = true, row.Seq
+			}
+		}()
+	}
+
+	// 4 sliding [from, to] range readers continuously position across segments
+	// that are simultaneously being unlinked by DeleteBefore.
+	for k := 0; k < 4; k++ {
+		wg.Add(1)
+		go func(seed uint64) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(seed, seed+19))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				hi := int(written.Load())
+				lo := int(pruned.Load())
+				if lo > hi {
+					lo = hi
+				}
+				startIdx := 0
+				if hi > 0 {
+					if rng.IntN(3) == 0 {
+						// Intentionally target the active deletion boundary.
+						startIdx = max(0, lo-rng.IntN(12))
+					} else {
+						startIdx = lo + rng.IntN(hi-lo+1)
+					}
+				}
+				endIdx := startIdx + 4 + rng.IntN(32)
+				from, to := wtTime(startIdx), wtTime(endIdx)
+				r, err := tbl.Reader(from, to)
+				if err != nil {
+					t.Errorf("open range reader: %v", err)
+					return
+				}
+				var (
+					haveSeq bool
+					lastSeq int64
+				)
+				for {
+					ts, row, err := r.Read()
+					if checkReaderErr("range reader", err) {
+						break
+					}
+					if ts.IsZero() {
+						break
+					}
+					if ts.Before(from) || ts.After(to) {
+						t.Errorf("range reader out of bounds [%v, %v]: %v", from, to, ts)
+						break
+					}
+					if haveSeq && row.Seq != lastSeq+1 {
+						t.Errorf("range reader sequence gap: got %d after %d", row.Seq, lastSeq)
+						break
+					}
+					haveSeq, lastSeq = true, row.Seq
+				}
+				_ = r.Close()
+			}
+		}(uint64(k) + 101)
+	}
+
+	const (
+		epochs         = 6
+		batchesPerPass = 32
+		rowsPerBatch   = 4
+		retainRows     = 32
+	)
+	seq := 0
+	for epoch := 0; epoch < epochs; epoch++ {
+		w, err := tbl.Writer()
+		if err != nil {
+			t.Fatalf("epoch %d writer: %v", epoch, err)
+		}
+		for b := 0; b < batchesPerPass; b++ {
+			for j := 0; j < rowsPerBatch; j++ {
+				if err := w.Write(wtTime(seq), wtRow{Price: float64(seq), Qty: 1, Seq: int64(seq)}); err != nil {
+					t.Fatalf("write %d: %v", seq, err)
+				}
+				seq++
+			}
+			written.Store(int64(seq))
+			if seq > retainRows && b%2 == 1 {
+				cut := seq - retainRows
+				pruned.Store(int64(cut))
+				if err := w.DeleteBefore(wtTime(cut)); err != nil {
+					t.Fatalf("delete before %d: %v", cut, err)
+				}
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("epoch %d close: %v", epoch, err)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+}

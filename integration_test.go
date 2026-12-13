@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -713,10 +714,159 @@ func TestIntegrationDeleteWhileReadersOpen(t *testing.T) {
 	if segs[0] <= 4 {
 		t.Fatalf("segments held by readers were not deleted: %v", segs)
 	}
-	for _, r := range readers {
-		if err := r.Close(); err != nil {
+	for r := range readers {
+		if err := readers[r].Close(); err != nil {
 			t.Fatalf("close reader: %v", err)
 		}
+	}
+}
+
+func TestRotationAndRetentionMemoryHandleSoak(t *testing.T) {
+	baseDir := t.TempDir()
+	dbDir := filepath.Join(baseDir, "soak")
+
+	runtime.GC()
+	runtime.GC()
+	baseGoroutines := runtime.NumGoroutine()
+
+	const (
+		batchRows   = 100
+		totalRows   = 30_000
+		warmupRows  = 4_000
+		retainRows  = 2_000
+		pruneStride = 200
+	)
+	bld := New(dbDir)
+	bld.Schema("rows", wtRow{}, uint64(batchRows*wtRowBytes), uint64(batchRows*wtRowBytes))
+	if err := bld.Create(); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db, err := Open(dbDir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	tbl, err := Store[wtRow](db, "rows")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	w, err := tbl.Writer()
+	if err != nil {
+		t.Fatalf("writer: %v", err)
+	}
+	tailer, err := tbl.Reader(time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("tailer: %v", err)
+	}
+
+	var (
+		readNext   int
+		warmupHeap uint64
+		prunes     int
+	)
+	drainTailer := func() {
+		for {
+			ts, row, rerr := tailer.Read()
+			if rerr != nil {
+				t.Fatalf("tailer read at %d: %v", readNext, rerr)
+			}
+			if ts.IsZero() {
+				return
+			}
+			if row.Seq != int64(readNext) {
+				t.Fatalf("tailer seq = %d, want %d", row.Seq, readNext)
+			}
+			readNext++
+		}
+	}
+
+	rng := rand.New(rand.NewPCG(77, 88))
+	for i := 0; i < totalRows; i++ {
+		price := math.Float64frombits(0x3FF0000000000000 | (rng.Uint64() & 0x000FFFFFFFFFFFFF))
+		qty := math.Float32frombits(0x3F800000 | (uint32(rng.Uint64()) & 0x007FFFFF))
+		row := wtRow{Price: price, Qty: qty, Seq: int64(i), Side: uint8(i & 1)}
+		if err := w.Write(wtTime(i), row); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if (i+1)%batchRows == 0 {
+			drainTailer()
+		}
+		if i+1 > retainRows && (i+1)%pruneStride == 0 {
+			cut := i + 1 - retainRows
+			if err := w.DeleteBefore(wtTime(cut)); err != nil {
+				t.Fatalf("delete before %d: %v", cut, err)
+			}
+			prunes++
+			// Periodically exercise short-lived range readers across retained segments.
+			if prunes%4 == 0 {
+				rr, rerr := tbl.Reader(wtTime(cut+batchRows), wtTime(i))
+				if rerr != nil {
+					t.Fatalf("range reader: %v", rerr)
+				}
+				count := 0
+				for count < 64 {
+					rts, _, rerr := rr.Read()
+					if rerr != nil {
+						_ = rr.Close()
+						t.Fatalf("range read: %v", rerr)
+					}
+					if rts.IsZero() {
+						break
+					}
+					count++
+				}
+				if cerr := rr.Close(); cerr != nil {
+					t.Fatalf("close range reader: %v", cerr)
+				}
+			}
+		}
+		if i+1 == warmupRows {
+			runtime.GC()
+			runtime.GC()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			warmupHeap = ms.HeapAlloc
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	drainTailer()
+	if readNext != totalRows {
+		t.Fatalf("tailer consumed %d rows, want %d", readNext, totalRows)
+	}
+	segs, err := listSegments(filepath.Join(dbDir, "rows"))
+	if err != nil {
+		t.Fatalf("list segments: %v", err)
+	}
+	if len(segs) == 0 || segs[len(segs)-1] < 100 || segs[0] < 80 {
+		t.Fatalf("unexpected rotation/prune bounds: first=%d last=%d count=%d", segs[0], segs[len(segs)-1], len(segs))
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var endMS runtime.MemStats
+	runtime.ReadMemStats(&endMS)
+	const maxHeapDrift = 8 << 20
+	if endMS.HeapAlloc > warmupHeap+maxHeapDrift {
+		t.Fatalf("heap drifted from %d to %d bytes across %d rows", warmupHeap, endMS.HeapAlloc, totalRows)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("db close: %v", err)
+	}
+	// On Windows, RemoveAll fails immediately if any segment or lock handle leaked.
+	if err := os.RemoveAll(dbDir); err != nil {
+		t.Fatalf("remove database directory after close: %v", err)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > baseGoroutines && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines {
+		t.Fatalf("leaked goroutines: before=%d after=%d", baseGoroutines, got)
 	}
 }
 
@@ -756,6 +906,7 @@ func TestRepositoryPurity(t *testing.T) {
 		t.Fatalf("read dir: %v", err)
 	}
 	allowedFiles := map[string]bool{".gitignore": true, "LICENSE": true, "README.md": true, "go.mod": true}
+	validGoName := regexp.MustCompile(`^[a-z0-9_]+\.go$`)
 	var goFiles []string
 	for _, e := range entries {
 		name := e.Name()
@@ -764,6 +915,9 @@ func TestRepositoryPurity(t *testing.T) {
 		case e.IsDir():
 			t.Errorf("unexpected directory %s", name)
 		case strings.HasSuffix(name, ".go"):
+			if !validGoName.MatchString(name) {
+				t.Errorf("invalid Go file name %s", name)
+			}
 			goFiles = append(goFiles, name)
 		case !allowedFiles[name]:
 			t.Errorf("unexpected file %s", name)

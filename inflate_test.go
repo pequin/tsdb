@@ -22,7 +22,15 @@ import (
 	"io"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"testing"
+)
+
+const maxCheckInflateBytes = 4 << 20
+
+var (
+	errInflateLimit   = errors.New("output limit exceeded")
+	validResetDeflate = []byte{0x01, 0x03, 0x00, 0xFC, 0xFF, 'o', 'k', '!'}
 )
 
 func stdDeflate(t testing.TB, data []byte, level int, dict []byte, chunks int) []byte {
@@ -97,7 +105,7 @@ func readAllInflater(f *inflater, bufSize int, limit int) ([]byte, error) {
 			return out, err
 		}
 		if len(out) > limit {
-			return out, errors.New("output limit exceeded")
+			return out, errInflateLimit
 		}
 	}
 }
@@ -201,23 +209,82 @@ func TestInflateRejectsBadInput(t *testing.T) {
 	}
 }
 
-// checkInflateAgainstStd decodes in with both decoders. The local decoder
-// must never panic, and whenever it accepts a stream the standard library
-// must produce identical output.
+func readAllStdFlate(src *bytes.Reader, dict []byte, limit int) (out []byte, exceeded bool, err error) {
+	var fr io.ReadCloser
+	if len(dict) > 0 {
+		fr = flate.NewReaderDict(src, dict)
+	} else {
+		fr = flate.NewReader(src)
+	}
+	defer func() { _ = fr.Close() }()
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := fr.Read(buf)
+		out = append(out, buf[:n]...)
+		if len(out) > limit {
+			return out, true, nil
+		}
+		if errors.Is(rerr, io.EOF) {
+			return out, false, nil
+		}
+		if rerr != nil {
+			return out, false, rerr
+		}
+	}
+}
+
+// checkInflateAgainstStd decodes in with both decoders, enforcing bidirectional
+// acceptance, byte-for-byte output parity, exact unread trailing byte counts
+// within maxCheckInflateBytes, and clean Reset reuse afterward.
 func checkInflateAgainstStd(t *testing.T, f *inflater, in []byte) {
+	t.Helper()
+	checkInflateDifferential(t, f, in, nil, 4096, maxCheckInflateBytes)
+}
+
+func checkInflateDifferential(t *testing.T, f *inflater, in, dict []byte, chunkSize, limit int) {
 	t.Helper()
 	var src bytes.Reader
 	src.Reset(in)
-	if err := f.Reset(&src, nil); err != nil {
+	if err := f.Reset(&src, dict); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	got, err := readAllInflater(f, 4096, 4<<20)
-	if err != nil {
-		return
+	got, err := readAllInflater(f, chunkSize, limit)
+
+	var stdSrc bytes.Reader
+	stdSrc.Reset(in)
+	want, stdExceeded, stdErr := readAllStdFlate(&stdSrc, dict, limit)
+
+	switch {
+	case errors.Is(err, errInflateLimit) || stdExceeded:
+		if err != nil && !errors.Is(err, errInflateLimit) {
+			t.Fatalf("inflater failed on stream exceeding limit: %v", err)
+		}
+		if stdErr != nil {
+			t.Fatalf("inflater exceeded limit on invalid stream (std err %v)", stdErr)
+		}
+	case err == nil:
+		if stdErr != nil {
+			t.Fatalf("inflater accepted stream rejected by standard library: %v", stdErr)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("accepted stream differs from standard library (got %d bytes, want %d)", len(got), len(want))
+		}
+		if src.Len() != stdSrc.Len() {
+			t.Fatalf("unread trailing byte mismatch: got %d, want %d", src.Len(), stdSrc.Len())
+		}
+	default:
+		if stdErr == nil {
+			t.Fatalf("inflater rejected valid stream (%d output bytes): %v", len(want), err)
+		}
 	}
-	want, stdErr := io.ReadAll(io.LimitReader(flate.NewReader(bytes.NewReader(in)), 4<<20+1))
-	if stdErr != nil || !bytes.Equal(got, want) {
-		t.Fatalf("accepted stream differs from standard library (std err %v)", stdErr)
+
+	src.Reset(validResetDeflate)
+	if rerr := f.Reset(&src, nil); rerr != nil {
+		t.Fatalf("post-check reset: %v", rerr)
+	}
+	recovered, rerr := readAllInflater(f, 16, 16)
+	if rerr != nil || string(recovered) != "ok!" || src.Len() != 0 {
+		t.Fatalf("post-check decode = (%q, %v, left %d)", recovered, rerr, src.Len())
 	}
 }
 
@@ -255,8 +322,10 @@ func FuzzInflate(f *testing.F) {
 	f.Add([]byte{0x03, 0x00})
 	f.Add([]byte{0x01, 0x00, 0x00, 0xFF, 0xFF})
 	f.Add(stdDeflate(f, []byte(strings.Repeat("fuzz seed ", 200)), flate.BestCompression, nil, 1))
-	inf := newInflater()
+	pool := sync.Pool{New: func() any { return newInflater() }}
 	f.Fuzz(func(t *testing.T, in []byte) {
+		inf, _ := pool.Get().(*inflater)
+		defer pool.Put(inf)
 		checkInflateAgainstStd(t, inf, in)
 	})
 }

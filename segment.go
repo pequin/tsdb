@@ -20,13 +20,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 )
 
 const (
-	segmentExt       = ".dat"
-	segmentDigits    = 20
-	segmentNameBytes = segmentDigits + len(segmentExt)
+	segmentExt            = ".dat"
+	segmentDigits         = 20
+	segmentNameBytes      = segmentDigits + len(segmentExt)
+	maxListSegmentRetries = 3
 )
 
 // segmentFileName formats id as a 20-digit zero-padded name with .dat suffix.
@@ -66,17 +68,39 @@ func parseSegmentName(name string) (uint64, bool) {
 }
 
 // listSegments returns the contiguous, ascending segment IDs of storeDir. Any
-// entry other than .lock and canonical segment files, or a gap in numbering,
-// is reported as ErrCorruptDatabase.
+// entry other than .lock and canonical segment files, or a persistent gap in
+// numbering, is reported as ErrCorruptDatabase. When concurrent pruning or
+// rotation spans multiple kernel Readdir buffers (for example on hash-indexed
+// directories with hundreds of segments), a transient gap is re-read while the
+// directory snapshot is actively changing.
 func listSegments(storeDir string) ([]uint64, error) {
+	var prev []uint64
+	for attempt := 0; ; attempt++ {
+		segs, missing, gap, err := readSegmentsOnce(storeDir)
+		if err != nil {
+			return nil, err
+		}
+		if !gap {
+			return segs, nil
+		}
+		if attempt >= maxListSegmentRetries || slices.Equal(segs, prev) {
+			return nil, fmt.Errorf("%w: missing segment %d", ErrCorruptDatabase, missing)
+		}
+		prev = segs
+	}
+}
+
+// readSegmentsOnce performs a single directory scan of storeDir and reports
+// whether the discovered segment IDs contain a gap.
+func readSegmentsOnce(storeDir string) (segs []uint64, missing uint64, gap bool, err error) {
 	entries, err := os.ReadDir(storeDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w: store directory: %w", ErrCorruptDatabase, err)
+			return nil, 0, false, fmt.Errorf("%w: store directory: %w", ErrCorruptDatabase, err)
 		}
-		return nil, fmt.Errorf("tsdb: list store directory: %w", err)
+		return nil, 0, false, fmt.Errorf("tsdb: list store directory: %w", err)
 	}
-	segs := make([]uint64, 0, len(entries))
+	segs = make([]uint64, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if name == lockFileName && e.Type().IsRegular() {
@@ -84,15 +108,15 @@ func listSegments(storeDir string) ([]uint64, error) {
 		}
 		id, ok := parseSegmentName(name)
 		if !ok || !e.Type().IsRegular() {
-			return nil, fmt.Errorf("%w: unexpected entry %q in store directory", ErrCorruptDatabase, name)
+			return nil, 0, false, fmt.Errorf("%w: unexpected entry %q in store directory", ErrCorruptDatabase, name)
 		}
 		segs = append(segs, id)
 	}
 	// os.ReadDir sorts by name, and fixed-width names sort numerically.
 	for i := 1; i < len(segs); i++ {
 		if segs[i] != segs[i-1]+1 {
-			return nil, fmt.Errorf("%w: missing segment %d", ErrCorruptDatabase, segs[i-1]+1)
+			return segs, segs[i-1] + 1, true, nil
 		}
 	}
-	return segs, nil
+	return segs, 0, false, nil
 }

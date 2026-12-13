@@ -270,9 +270,9 @@ func decodeStore(d *schemaDecoder) (storeSchema, error) {
 	return s, nil
 }
 
-// writeSchemaFileAtomic durably replaces <dir>/schema with data via
-// schema.tmp, fsync, close, and rename.
-func writeSchemaFileAtomic(dir string, data []byte) error {
+// stageSchemaTempFile writes and fsyncs <dir>/schema.tmp before store
+// directories are created or committed.
+func stageSchemaTempFile(dir string, data []byte) error {
 	tmp := filepath.Join(dir, schemaTempFileName)
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644) //nolint:gosec // The schema file is world-readable by design (0o644).
 	if err != nil {
@@ -289,10 +289,26 @@ func writeSchemaFileAtomic(dir string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("tsdb: close schema temp file: %w", err)
 	}
+	return nil
+}
+
+// commitSchemaTempFile atomically publishes <dir>/schema.tmp as <dir>/schema
+// and fsyncs the parent directory.
+func commitSchemaTempFile(dir string) error {
+	tmp := filepath.Join(dir, schemaTempFileName)
 	if err := os.Rename(tmp, filepath.Join(dir, schemaFileName)); err != nil {
 		return fmt.Errorf("tsdb: rename schema file: %w", err)
 	}
 	return syncDir(dir)
+}
+
+// writeSchemaFileAtomic durably replaces <dir>/schema with data via
+// schema.tmp, fsync, close, and rename.
+func writeSchemaFileAtomic(dir string, data []byte) error {
+	if err := stageSchemaTempFile(dir, data); err != nil {
+		return err
+	}
+	return commitSchemaTempFile(dir)
 }
 
 // readSchemaFile loads and validates <dir>/schema.

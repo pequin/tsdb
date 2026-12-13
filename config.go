@@ -51,6 +51,7 @@ const (
 	defaultReadQueueSize  = 64
 
 	recoveryVerifyChunkSize = 64 * 1024
+	maxClosedMaxTsCache     = 4096
 )
 
 // schemaMagic opens every schema file.

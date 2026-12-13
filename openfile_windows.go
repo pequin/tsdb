@@ -19,7 +19,9 @@ package tsdb
 import (
 	"errors"
 	"os"
+	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -31,10 +33,11 @@ const (
 	fileDispositionFlagPosixSemantics = 0x00000002
 	posixDeleteFlags                  = fileDispositionFlagDelete | fileDispositionFlagPosixSemantics
 
-	deleteAccess        = 0x00010000        // DELETE
-	errInvalidFunction  = syscall.Errno(1)  // ERROR_INVALID_FUNCTION
-	errNotSupported     = syscall.Errno(50) // ERROR_NOT_SUPPORTED
-	errInvalidParameter = syscall.Errno(87) // ERROR_INVALID_PARAMETER
+	deleteAccess             = 0x00010000        // DELETE
+	errInvalidFunction       = syscall.Errno(1)  // ERROR_INVALID_FUNCTION
+	errNotSupported          = syscall.Errno(50) // ERROR_NOT_SUPPORTED
+	errInvalidParameter      = syscall.Errno(87) // ERROR_INVALID_PARAMETER
+	openDeletePendingRetries = 11                // Gosched + 25us..12.8ms (~25.6ms total)
 )
 
 var procSetFileInformationByHandle = modKernel32.NewProc("SetFileInformationByHandle")
@@ -65,9 +68,24 @@ func openSegmentFile(path string, flag int, perm os.FileMode) (*os.File, error) 
 	if flag&os.O_CREATE != 0 && perm&0o200 == 0 {
 		attrs = syscall.FILE_ATTRIBUTE_READONLY
 	}
-	h, err := syscall.CreateFile(p, access,
-		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
-		nil, disposition, attrs, 0)
+	var h syscall.Handle
+	for attempt := 0; ; attempt++ {
+		h, err = syscall.CreateFile(p, access,
+			syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+			nil, disposition, attrs, 0)
+		if err == nil || disposition != syscall.OPEN_EXISTING || !errors.Is(err, syscall.ERROR_ACCESS_DENIED) || attempt >= openDeletePendingRetries {
+			break
+		}
+		// Between SetFileInformationByHandle(FileDispositionInfoEx) and
+		// CloseHandle in removeSegmentFile, NTFS marks the file delete-pending
+		// and fails CreateFileW(OPEN_EXISTING) with ERROR_ACCESS_DENIED until
+		// CloseHandle finishes unlinking the directory entry.
+		if attempt == 0 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Duration(25<<(attempt-1)) * time.Microsecond)
+		}
+	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -90,7 +108,7 @@ func removeSegmentFile(path string) error {
 	if err != nil {
 		return &os.PathError{Op: "remove", Path: path, Err: err}
 	}
-	err = setDisposition(h, fileDispositionInfoEx, posixDeleteFlags)
+	err = setDispositionEx(h, posixDeleteFlags)
 	closeErr := syscall.CloseHandle(h)
 	if errors.Is(err, errInvalidParameter) || errors.Is(err, errNotSupported) || errors.Is(err, errInvalidFunction) {
 		// The shared handle was closed without a delete disposition, so the
@@ -121,7 +139,7 @@ func removeSegmentFileExclusive(path string) error {
 	if err != nil {
 		return &os.PathError{Op: "remove", Path: path, Err: err}
 	}
-	err = setDisposition(h, fileDispositionInfo, 1) // FILE_DISPOSITION_INFO{DeleteFile: TRUE}
+	err = setDispositionClassic(h, 1) // FILE_DISPOSITION_INFO{DeleteFile: TRUE}
 	closeErr := syscall.CloseHandle(h)
 	if err != nil {
 		return &os.PathError{Op: "remove", Path: path, Err: err}
@@ -132,11 +150,22 @@ func removeSegmentFileExclusive(path string) error {
 	return nil
 }
 
-// setDisposition calls SetFileInformationByHandle with a 4-byte disposition
-// structure (FILE_DISPOSITION_INFO or FILE_DISPOSITION_INFO_EX).
-func setDisposition(h syscall.Handle, class uintptr, value uint32) error {
-	r1, _, callErr := procSetFileInformationByHandle.Call(uintptr(h), class,
-		uintptr(unsafe.Pointer(&value)), unsafe.Sizeof(value)) //nolint:gosec // Audited: syscall argument kept alive for the call.
+// setDispositionEx calls SetFileInformationByHandle with a 4-byte
+// FILE_DISPOSITION_INFO_EX structure.
+func setDispositionEx(h syscall.Handle, flags uint32) error {
+	r1, _, callErr := procSetFileInformationByHandle.Call(uintptr(h), fileDispositionInfoEx,
+		uintptr(unsafe.Pointer(&flags)), unsafe.Sizeof(flags)) //nolint:gosec // Audited: syscall argument kept alive for the call.
+	if r1 == 0 {
+		return callErr
+	}
+	return nil
+}
+
+// setDispositionClassic calls SetFileInformationByHandle with a 1-byte
+// FILE_DISPOSITION_INFO structure.
+func setDispositionClassic(h syscall.Handle, del uint8) error {
+	r1, _, callErr := procSetFileInformationByHandle.Call(uintptr(h), fileDispositionInfo,
+		uintptr(unsafe.Pointer(&del)), unsafe.Sizeof(del)) //nolint:gosec // Audited: syscall argument kept alive for the call.
 	if r1 == 0 {
 		return callErr
 	}

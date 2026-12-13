@@ -206,6 +206,76 @@ func TestBuilderCreateTargets(t *testing.T) {
 		t.Fatalf("stale temp file not replaced: %v", err)
 	}
 
+	// (a) Aborted Create leaving schema.tmp and an empty registered store subdir.
+	aborted := t.TempDir()
+	if err := os.WriteFile(filepath.Join(aborted, schemaTempFileName), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(aborted, "rows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(aborted); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("open half-created db: %v, want ErrNotFound", err)
+	}
+	b = New(aborted)
+	b.Schema("rows", wtRow{}, KB, KB)
+	b.Schema("quotes", wtQuote{}, KB, KB)
+	if err := b.Create(); err != nil {
+		t.Fatalf("retry after aborted create with empty store dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aborted, schemaTempFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("schema.tmp still present after retry: %v", err)
+	}
+	db, err := Open(aborted)
+	if err != nil {
+		t.Fatalf("open recovered db: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close recovered db: %v", err)
+	}
+
+	// (b) schema.tmp with a non-empty store subdir must be rejected.
+	withData := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withData, schemaTempFileName), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(withData, "rows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(withData, "rows", segmentFileName(1)), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b = New(withData)
+	b.Schema("rows", wtRow{}, KB, KB)
+	if err := b.Create(); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("non-empty store dir with schema.tmp: %v, want ErrAlreadyExists", err)
+	}
+
+	// (c) schema.tmp with an unregistered subdir must be rejected.
+	unregistered := t.TempDir()
+	if err := os.WriteFile(filepath.Join(unregistered, schemaTempFileName), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(unregistered, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b = New(unregistered)
+	b.Schema("rows", wtRow{}, KB, KB)
+	if err := b.Create(); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("unregistered subdir with schema.tmp: %v, want ErrAlreadyExists", err)
+	}
+
+	// (d) Empty registered subdir without schema.tmp must be rejected.
+	noTemp := t.TempDir()
+	if err := os.Mkdir(filepath.Join(noTemp, "rows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b = New(noTemp)
+	b.Schema("rows", wtRow{}, KB, KB)
+	if err := b.Create(); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("empty subdir without schema.tmp: %v, want ErrAlreadyExists", err)
+	}
+
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -718,5 +788,29 @@ func TestStoresRegistrationOrder(t *testing.T) {
 	}
 	if fmt.Sprint(got) != "[zeta alpha mid]" {
 		t.Fatalf("stores = %v", got)
+	}
+}
+
+func TestWriterClosedMaxTsBoundedAndCompacted(t *testing.T) {
+	w := &Writer[wtRow]{closedMaxTs: make(map[uint64]int64)}
+	total := maxClosedMaxTsCache + 1500
+	for id := 1; id <= total; id++ {
+		w.recordClosedMaxTs(uint64(id), int64(id)*10)
+		if len(w.closedMaxTs) > maxClosedMaxTsCache {
+			t.Fatalf("closedMaxTs grew to %d, limit %d", len(w.closedMaxTs), maxClosedMaxTsCache)
+		}
+	}
+	if got := w.closedMaxTs[uint64(total)]; got != int64(total)*10 {
+		t.Fatalf("latest cached maxTs = %d, want %d", got, int64(total)*10)
+	}
+	prev := len(w.closedMaxTs)
+	for id := range w.closedMaxTs {
+		if id < uint64(total)-4 {
+			delete(w.closedMaxTs, id)
+		}
+	}
+	w.compactClosedMaxTs(prev)
+	if len(w.closedMaxTs) != 5 {
+		t.Fatalf("compacted closedMaxTs len = %d, want 5", len(w.closedMaxTs))
 	}
 }
