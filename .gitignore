@@ -1,0 +1,36 @@
+# Go build and test artifacts
+*.exe
+*.test
+*.out
+coverage.txt
+bin/
+dist/
+vendor/
+
+# Go workspace files
+go.work
+go.work.sum
+
+# OS and IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# AI agent files
+AGENTS.md
+ARCHITECTURE.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.cursor*
+.windsurf/
